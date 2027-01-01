@@ -442,6 +442,40 @@
     } catch (err) { out.textContent = `Verify error: ${err.message}`; }
   }
 
+  async function copyText(text) {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      ta.remove();
+    }
+  }
+
+  async function connectScrumpleAddress(expectedNetwork) {
+    if (!window.scruple || typeof window.scruple.connect !== "function") {
+      throw new Error("Scrumple wallet extension (window.scruple) not detected.");
+    }
+    const res = await window.scruple.connect();
+    if (expectedNetwork && res?.network && res.network !== expectedNetwork) {
+      throw new Error(
+        `Scrumple is on ${res.network}, but this table runs on ${expectedNetwork}. Switch network in Scrumple.`,
+      );
+    }
+    if (!res?.address) {
+      throw new Error("No address returned by Scrumple wallet.");
+    }
+    try {
+      localStorage.setItem("scruple_games_payout_addr", res.address);
+    } catch {}
+    return res.address;
+  }
+
   function renderSettlements() {
     const snap = state.roomSnapshot;
     const list = $("settlementHeroList");
@@ -449,21 +483,43 @@
       list.innerHTML = `<div class="muted small">No payouts recorded for this room.</div>`;
       return;
     }
+    const hasScrumple = typeof window.scruple !== "undefined";
+    const savedAddr = (() => {
+      try {
+        return localStorage.getItem("scruple_games_payout_addr") || "";
+      } catch {
+        return "";
+      }
+    })();
     list.innerHTML = snap.settlements.map((s) => {
       const isMine = s.pubkey === state.auth.pubkey;
       const p = snap.room.state.players.find((pl) => pl.pubkey === s.pubkey);
       const name = p ? p.displayName : shortPk(s.pubkey);
       let actionHtml = "";
       if (isMine && s.status === "PENDING") {
+        const defaultAddr = escapeHtml(state.profile.l1Address || savedAddr);
         actionHtml = `<div class="stack-sm">
-          <button class="btn btn-primary btn-sm" data-claim-note="${s.id}">Claim scashA Note</button>
-          <div class="row-inline">
-            <input type="text" placeholder="L1 address (${state.config.network})" value="${escapeHtml(state.profile.l1Address || "")}" data-melt-addr="${s.id}" style="flex:1;min-width:0;">
-            <button class="btn btn-secondary btn-sm" data-claim-melt="${s.id}">Melt</button>
+          <button class="btn btn-primary btn-sm" data-claim-note="${s.id}">Claim as eCash Note</button>
+          <div class="row-inline-wrap">
+            <input type="text" placeholder="dxsl1p... / txsl1p... / xsl1p..." value="${defaultAddr}" data-melt-addr="${s.id}" style="flex:1;min-width:210px;">
+            ${hasScrumple ? `<button class="btn btn-secondary btn-sm" data-scrumple-addr="${s.id}">Use Scrumple</button>` : ""}
+            <button class="btn btn-secondary btn-sm" data-claim-melt="${s.id}">Melt to L1 Address</button>
           </div>
+          <div class="small muted">
+            Need a Scruple L1 payout address or want to publish yours to Nostr (<code>kind:10133</code> / <code>kind:10022</code>)?
+            <a href="https://5tzjs3qjjoky652oxnnxehn80ix4tj1s20y8ocjxaosu7pyt3aa3web.nsite.scuba323.com/" target="_blank" rel="noopener noreferrer" style="color:var(--accent);">Manage on nsite ↗</a>
+          </div>
+          <div class="small muted">L1 melts deduct the mint's network fee reserve from the payout amount before broadcasting.</div>
         </div>`;
       } else if (isMine && s.payoutNote) {
-        actionHtml = `<textarea readonly rows="2">${escapeHtml(s.payoutNote)}</textarea>`;
+        actionHtml = `<div class="qr-row">
+          <img class="qr-img" src="/api/qr?text=${encodeURIComponent(s.payoutNote)}" alt="Payout eCash QR" onerror="this.style.display='none'">
+          <div style="flex:1;min-width:0;">
+            <div class="small muted" style="margin-bottom:4px;">Bearer note (scan QR or copy into your Scruple wallet):</div>
+            <pre class="fair-cmd-pre" style="color:var(--text);">${escapeHtml(s.payoutNote)}</pre>
+            <button class="btn btn-secondary btn-sm" data-copy-note="${s.id}" style="margin-top:6px;">Copy Note</button>
+          </div>
+        </div>`;
       } else if (isMine && s.status === "MELTING") {
         actionHtml = `<div class="small muted">Tx: <code>${escapeHtml(s.meltTxid || "pending")}</code> (${s.meltConfirmations} confs)</div>
           <button class="btn btn-ghost btn-sm" data-refresh-melt="${s.id}">Refresh Melt Status</button>`;
@@ -477,12 +533,39 @@
     }).join("");
 
     list.querySelectorAll("[data-claim-note]").forEach((btn) => {
-      btn.onclick = async () => { try { await api(`/api/settlements/${btn.dataset.claimNote}/claim-note`, { method: "POST" }); showToast("Bearer note issued!"); } catch (err) { showToast(err.message, true); } };
+      btn.onclick = async () => { try { await api(`/api/settlements/${btn.dataset.claimNote}/claim-note`, { method: "POST" }); showToast("Bearer note issued! Scan QR or copy into your Scruple wallet."); } catch (err) { showToast(err.message, true); } };
+    });
+    list.querySelectorAll("[data-copy-note]").forEach((btn) => {
+      btn.onclick = async () => {
+        const s = snap.settlements.find((item) => item.id === btn.dataset.copyNote);
+        if (!s?.payoutNote) return;
+        await copyText(s.payoutNote);
+        btn.textContent = "Copied!";
+        setTimeout(() => { btn.textContent = "Copy Note"; }, 1800);
+      };
+    });
+    list.querySelectorAll("[data-scrumple-addr]").forEach((btn) => {
+      btn.onclick = async () => {
+        const id = btn.dataset.scrumpleAddr;
+        const input = list.querySelector(`[data-melt-addr="${id}"]`);
+        try {
+          const addr = await connectScrumpleAddress(state.config?.network);
+          if (input) input.value = addr;
+          showToast(`Connected Scrumple: ${shortPk(addr)}`);
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      };
     });
     list.querySelectorAll("[data-claim-melt]").forEach((btn) => {
       btn.onclick = async () => {
         const id = btn.dataset.claimMelt;
         const addr = list.querySelector(`[data-melt-addr="${id}"]`).value.trim();
+        if (addr) {
+          try {
+            localStorage.setItem("scruple_games_payout_addr", addr);
+          } catch {}
+        }
         try { await api(`/api/settlements/${id}/claim-melt`, { method: "POST", body: JSON.stringify({ destinationAddress: addr }) }); showToast("L1 melt submitted!"); } catch (err) { showToast(err.message, true); }
       };
     });
